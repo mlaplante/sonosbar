@@ -1,0 +1,118 @@
+# Tells the private dashboard (mlaplante/repostatus) how this repo is doing, once a
+# week. Written by scripts/make-workflow.mjs there: change it there, not here.
+name: Report to repostatus
+
+on:
+  schedule:
+    # Tuesday, after Monday's weekly jobs, which GitHub starts up to 16 hours late.
+    - cron: "21 6 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.repository_owner == 'mlaplante'
+    runs-on: ubuntu-slim # a third of the price of ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      statuses: read
+      vulnerability-alerts: read # Dependabot alerts
+      id-token: write # lets GitHub vouch for which repo is calling; grants nothing here
+    steps:
+      - name: Send this repo's status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_URL: https://repostatus.laplantewebdevelopment.workers.dev/report
+        run: |
+          # Sends this repo's own status to the dashboard. Prints nothing about it: logs
+          # of public repos are public. Needs GH_TOKEN, GITHUB_REPOSITORY, REPORT_URL.
+          set -euo pipefail
+          dir=$(mktemp -d)
+          touch "$dir/gaps"
+          repo="repos/$GITHUB_REPOSITORY"
+
+          # read_api NAME PATH JQ FALLBACK: saves the answer as NAME.json. A missing thing
+          # is the fallback; anything else that goes wrong is also noted in the report.
+          read_api() {
+            if ! gh api "$repo$2" --jq "$3" >"$dir/$1.json" 2>"$dir/err"; then
+              printf '%s' "$4" >"$dir/$1.json"
+              grep -qE 'HTTP (404|409)' "$dir/err" || echo "$1: $(head -c 200 "$dir/err" | tr '\n' ' ')" >>"$dir/gaps"
+            fi
+          }
+
+          read_api repo "" '{branch: .default_branch, private, home: .html_url, pushed_at}' '{}'
+          branch=$(jq -r '.branch // "main"' "$dir/repo.json")
+          read_api commits "/commits?sha=$branch&per_page=30" '[.[] | {sha, at: .commit.committer.date,
+            title: (.commit.message | split("\n")[0] | .[:120]),
+            skip: (.commit.message | test("\\[(skip ci|ci skip|no ci|skip actions|actions skip)\\]"; "i"))}]' '[]'
+
+          # Checks and statuses on the newest commits, to find what last deployed.
+          echo '{}' >"$dir/checks.json"
+          echo '{}' >"$dir/statuses.json"
+          for sha in $(jq -r '.[:8][].sha' "$dir/commits.json"); do
+            read_api one "/commits/$sha/check-runs?per_page=100" '[.check_runs[] | {name, status, conclusion,
+              app: .app.slug, started_at, completed_at, url: (.details_url // .html_url)}]' '[]'
+            jq --arg sha "$sha" --slurpfile one "$dir/one.json" '.[$sha] = $one[0]' "$dir/checks.json" >"$dir/t" && mv "$dir/t" "$dir/checks.json"
+            read_api one "/commits/$sha/status" '[.statuses[] | {context, state, at: .updated_at, url: .target_url}]' '[]'
+            jq --arg sha "$sha" --slurpfile one "$dir/one.json" '.[$sha] = $one[0]' "$dir/statuses.json" >"$dir/t" && mv "$dir/t" "$dir/statuses.json"
+          done
+
+          # Workflows that run on a schedule, with their latest runs.
+          read_api workflows "/actions/workflows?per_page=100" '[.workflows[]
+            | select(.path | test("^\\.github/workflows/") and (endswith("/repostatus.yml") | not))
+            | {id, name, path, state, created_at}]' '[]'
+          echo '[]' >"$dir/jobs.json"
+          while IFS=$'\t' read -r id path; do
+            crons=$(gh api "$repo/contents/$path?ref=$branch" -H "Accept: application/vnd.github.raw" 2>/dev/null |
+              sed -nE "s/^[[:space:]]*-[[:space:]]*cron:[[:space:]]*[\"']?([^\"'#]+).*/\1/p" | jq -R . | jq -sc .) || continue
+            [ "$crons" != "[]" ] || continue
+            runs="/actions/workflows/$id/runs?exclude_pull_requests=true"
+            pick='{total: .total_count, runs: [.workflow_runs[] | {id, status, conclusion, at: .created_at, url: .html_url}]}'
+            read_api runs "$runs&event=schedule&per_page=5" "$pick" '{"total":0,"runs":[]}'
+            read_api good "$runs&status=success&branch=$branch&per_page=1" "$pick" '{"total":0,"runs":[]}'
+            jq --argjson id "$id" --argjson crons "$crons" --slurpfile w "$dir/workflows.json" \
+              --slurpfile runs "$dir/runs.json" --slurpfile good "$dir/good.json" \
+              '. + [($w[0][] | select(.id == $id)) + {crons: $crons, total: $runs[0].total, runs: $runs[0].runs, good: $good[0].runs[0]}]' \
+              "$dir/jobs.json" >"$dir/t" && mv "$dir/t" "$dir/jobs.json"
+          done < <(jq -r '.[] | [.id, .path] | @tsv' "$dir/workflows.json")
+
+          read_api alerts "/dependabot/alerts?state=open&per_page=100" '[.[].security_advisory.severity]' 'null'
+
+          echo 'null' >"$dir/security.json"
+          read_api tree "/git/trees/$branch?recursive=1" '{path: ([.tree[].path | select(test("(^|/)security\\.txt$"))
+            | select(test("(^|/)(node_modules|dist|build|out)/") | not)] | first)}' '{}'
+          path=$(jq -r '.path // empty' "$dir/tree.json")
+          if [ -n "$path" ]; then
+            expires=$(gh api "$repo/contents/$path?ref=$branch" -H "Accept: application/vnd.github.raw" 2>/dev/null |
+              sed -nE 's/^[Ee]xpires:[[:space:]]*([^[:space:]]+).*/\1/p' | head -n 1) || expires=""
+            jq -n --arg path "$path" --arg expires "$expires" '{path: $path, expires: $expires}' >"$dir/security.json"
+          fi
+
+          jq -n --slurpfile repo "$dir/repo.json" --slurpfile commits "$dir/commits.json" \
+            --slurpfile checks "$dir/checks.json" --slurpfile statuses "$dir/statuses.json" \
+            --slurpfile jobs "$dir/jobs.json" --slurpfile alerts "$dir/alerts.json" \
+            --slurpfile security "$dir/security.json" --rawfile gaps "$dir/gaps" \
+            '{v: 1, repo: $repo[0], commits: $commits[0], checks: $checks[0], statuses: $statuses[0], jobs: $jobs[0],
+              alerts: $alerts[0], security: $security[0], gaps: ($gaps | split("\n") | map(select(. != "")))}' >"$dir/report.json"
+
+          # GitHub vouches for which repo this is, so there is no key to store. Without
+          # that (on your own machine) the report goes out unsigned, which only a local
+          # dashboard accepts.
+          token=""
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=repostatus" | jq -r .value)
+            echo "::add-mask::$token"
+          fi
+          code=$(curl -sS -o "$dir/answer" -w '%{http_code}' --max-time 30 --retry 2 -X POST "$REPORT_URL" \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+            -H "X-Repo: $GITHUB_REPOSITORY" --data-binary "@$dir/report.json") || code=000
+          case "$code" in
+            200) echo "Reported." ;;
+            000 | 404) echo "::warning::The dashboard isn't answering (HTTP $code). Nothing was reported." ;;
+            *) echo "::error::The dashboard refused the report (HTTP $code): $(head -c 300 "$dir/answer")" && exit 1 ;;
+          esac
